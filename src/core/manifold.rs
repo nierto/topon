@@ -4,13 +4,10 @@
 //! implementations (`Sphere`, `EuclideanSpace`, `HyperbolicSpace`) rather
 //! than reimplementing the geometry here.
 
-use g_math::fixed_point::imperative::fused;
-use g_math::fixed_point::imperative::manifold::{
-    EuclideanSpace, HyperbolicSpace, Manifold, Sphere,
-};
+use alloc::vec::Vec;
 use g_math::fixed_point::imperative::FixedVector;
-use crate::FixedPoint;
 
+use super::format::FixedFormat;
 use crate::ToponError;
 
 /// Which manifold to project coordinates onto.
@@ -24,56 +21,45 @@ pub enum ManifoldType {
     Hyperbolic,
 }
 
-/// Lift spatial components onto the hyperboloid: prepend x₀ = √(1 + Σxᵢ²).
+/// Lift spatial components onto the hyperboloid: prepend `x₀ = √(1 + Σxᵢ²)`.
 ///
 /// The single implementation of the hyperboloid constraint, shared by
 /// manifold projection and the geodesic mixer's re-projection step.
 ///
-/// Computed as `√(1² + Σxᵢ²)` via [`fused::sqrt_sum_sq`], so the squares, the
-/// accumulation and the square root all stay at compute tier with a single
-/// rounding at the end — instead of rounding once per `x*x`, once per `+=`,
-/// and again at the `sqrt`.
-pub fn hyperboloid_lift(spatial: &[FixedPoint]) -> Result<FixedVector<FixedPoint>, ToponError> {
-    // Seed slot 0 with 1 so the fused norm computes √(1 + Σxᵢ²) directly,
-    // then overwrite it with the result — one allocation, no second pass.
+/// Computed at compute tier with a single rounding at the end, and fallible on
+/// overflow (returns [`ToponError::MathOverflow`] instead of panicking).
+pub fn hyperboloid_lift<T: FixedFormat>(spatial: &[T]) -> Result<FixedVector<T>, ToponError> {
+    let x0 = T::hyperboloid_x0(spatial)?;
     let mut components = Vec::with_capacity(spatial.len() + 1);
-    components.push(FixedPoint::one());
+    components.push(x0);
     components.extend_from_slice(spatial);
-    components[0] = fused::sqrt_sum_sq(&components);
-    Ok(FixedVector::from_slice(&components))
+    Ok(T::vec_from_slice(&components))
 }
 
 /// Project a raw coordinate vector onto the target manifold.
 ///
 /// - **Sphere**: normalize to unit length (errors on the zero vector).
 /// - **Euclidean**: pass through unchanged.
-/// - **Hyperbolic**: hyperboloid model — prepend x₀ = √(1 + Σxᵢ²).
-pub fn project_to_manifold(
-    raw: &FixedVector<FixedPoint>,
+/// - **Hyperbolic**: hyperboloid model — prepend `x₀ = √(1 + Σxᵢ²)`.
+pub fn project_to_manifold<T: FixedFormat>(
+    raw: &FixedVector<T>,
     manifold_type: ManifoldType,
-) -> Result<FixedVector<FixedPoint>, ToponError> {
+) -> Result<FixedVector<T>, ToponError> {
     match manifold_type {
         ManifoldType::Sphere => {
-            let norm_sq = raw.length_squared();
-            if norm_sq.is_zero() {
+            let norm_sq = T::vec_length_squared_checked(raw)?;
+            if norm_sq.is_zero_val() {
                 return Err(ToponError::DegenerateVector);
             }
             // Reciprocal-multiply rather than `normalized()`, which divides
             // once per component. A fixed-point division costs ~200 multiplies,
             // so at S^128 this replaces ~129 divisions with one `inv_sqrt` and
             // 129 multiplies — the dominant cost in sphere-mode hashing.
-            //
-            // `try_inv_sqrt` (not `fused::inv_sqrt_sum_sq`) because the fused
-            // form panics on a zero norm or a reciprocal that overflows
-            // storage; this crate returns errors instead of panicking.
-            let inv_norm = norm_sq.try_inv_sqrt()?;
-            Ok(raw.map(|v| v * inv_norm))
+            let inv_norm = norm_sq.try_inv_sqrt_val()?;
+            Ok(T::vec_scale_checked(raw, inv_norm)?)
         }
         ManifoldType::Euclidean => Ok(raw.clone()),
-        ManifoldType::Hyperbolic => {
-            let spatial: Vec<FixedPoint> = raw.iter().copied().collect();
-            hyperboloid_lift(&spatial)
-        }
+        ManifoldType::Hyperbolic => hyperboloid_lift(T::vec_as_slice(raw)),
     }
 }
 
@@ -83,19 +69,27 @@ pub fn project_to_manifold(
 /// sphere, straight-line distance in Euclidean space, and hyperbolic distance
 /// on the hyperboloid. Both points must lie on the manifold (as all Topon
 /// hash outputs do).
-pub fn geodesic_distance(
-    a: &FixedVector<FixedPoint>,
-    b: &FixedVector<FixedPoint>,
+///
+/// # Errors
+///
+/// - [`ToponError::InvalidConfig`] if `a` and `b` have different lengths, if
+///   they are empty, or if a Sphere/Hyperbolic vector has fewer than 2
+///   ambient components.
+/// - [`ToponError::MathOverflow`] if the distance computation overflows `T`.
+pub fn geodesic_distance<T: FixedFormat>(
+    a: &FixedVector<T>,
+    b: &FixedVector<T>,
     manifold_type: ManifoldType,
-) -> Result<FixedPoint, ToponError> {
-    let d = match manifold_type {
-        ManifoldType::Sphere => Sphere { dim: a.len().saturating_sub(1) }.distance(a, b)?,
-        ManifoldType::Euclidean => EuclideanSpace { dim: a.len() }.distance(a, b)?,
-        ManifoldType::Hyperbolic => {
-            HyperbolicSpace { dim: a.len().saturating_sub(1) }.distance(a, b)?
-        }
-    };
-    Ok(d)
+) -> Result<T, ToponError> {
+    let a_len = T::vec_as_slice(a).len();
+    let b_len = T::vec_as_slice(b).len();
+    if a_len != b_len || a_len == 0 {
+        return Err(ToponError::InvalidConfig);
+    }
+    if matches!(manifold_type, ManifoldType::Sphere | ManifoldType::Hyperbolic) && a_len < 2 {
+        return Err(ToponError::InvalidConfig);
+    }
+    Ok(T::manifold_distance(a, b, manifold_type)?)
 }
 
 /// Number of raw components to generate before manifold projection.

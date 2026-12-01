@@ -11,34 +11,24 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.profile }})
+    name: test (all formats)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # Precision profile is a compile-time cfg (see build.rs). All five
-        # advertised profiles are covered: the hash path and the test suite
-        # must build and pass at every Q-format the README claims support for.
-        profile: [realtime, compact, embedded, balanced, scientific]
-    env:
-      GMATH_PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.profile }}
-      # Release mode: the 150k-path collision scan is impractically slow
-      # unoptimized (and is #[ignore]d in debug builds).
+      # Every format (Q22.10, Q16.16, Q32.32, Q64.64, Q128.128, Q256.256)
+      # is tested and golden-pinned in a single release run, including the
+      # 150k-path collision scan.
       - run: cargo test --release
+      # Verify `#![no_std]` + `alloc` core builds and tests without `eval`.
+      - run: cargo test --no-default-features
       - run: cargo run --release --example compare
       - run: cargo run --release --example bench
 
   lint:
     name: clippy
     runs-on: ubuntu-latest
-    env:
-      GMATH_PROFILE: embedded
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -46,12 +36,12 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --lib --no-default-features -- -D warnings
 
   docs:
     name: rustdoc
     runs-on: ubuntu-latest
     env:
-      GMATH_PROFILE: embedded
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4

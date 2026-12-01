@@ -7,8 +7,16 @@
 //! ## Modes
 //!
 //! - [`mode::domain`] — Domain name hashing (irrational mixing, proven quality)
-//! - [`mode::speed`] — Throughput-optimized (expanding multiply-mod-1 sponge)
+//! - [`mode::speed`] — Throughput-optimized (expanding multiply-mod-1 sponge,
+//!   including streaming via [`SpeedStream`])
 //! - [`mode::hierarchical`] — Tree-structured input on hyperbolic space
+//!
+//! ## Formats
+//!
+//! Every hasher is generic over any `g_math` fixed-point format implementing
+//! [`FixedFormat`], defaulting to [`Q64_64`]. Multiple formats (e.g.
+//! `Fixed<i32, 10>` for vocabulary embeddings and [`Q64_64`] for domains) can
+//! coexist in the same binary with zero environment variables or build scripts.
 //!
 //! ## Quick start
 //!
@@ -24,30 +32,42 @@
 //! Hash *values* are part of the public contract, not just the API. Until
 //! 1.0 output may change between releases: any release that changes output
 //! for any input bumps the minor version; patch releases are bit-identical.
-//! Output depends on the compile-time `GMATH_PROFILE` — values are only
-//! comparable between builds using the same profile. The profile fixes
-//! [`FixedPoint`], the g_math format every coordinate is stored in.
+//! Output depends on the chosen fixed-point format `T` — coordinates are
+//! comparable only across the same format.
 
+// Core topon uses `#![no_std]` + `alloc` (with zero floating-point tokens).
+// Only the optional `eval` feature (and unit tests) pulls in `std`.
+#![no_std]
 // Determinism is the crate's core guarantee; no part of it needs `unsafe`.
 #![forbid(unsafe_code)]
 
-use g_math::fixed_point::imperative::FixedVector;
+extern crate alloc;
+#[cfg(any(feature = "eval", test))]
+extern crate std;
 
-include!(concat!(env!("OUT_DIR"), "/format.rs"));
+pub use g_math::fixed_point::{
+    Fixed, FixedVector, Q128_128, Q16_16, Q256_256, Q32_32, Q64_64,
+};
 
-pub mod core;
-pub mod mixing;
-pub mod mode;
-pub mod eval;
+/// Default fixed-point format (`Q64.64`).
+pub type FixedPoint = Q64_64;
+
+pub(crate) mod core;
+pub(crate) mod mixing;
+
 pub mod compat;
+#[cfg(feature = "eval")]
+pub mod eval;
+pub mod mode;
 
 // Re-export key types for convenience
 pub use crate::core::config::{CoordinateConfig, MAX_DIMENSION};
+pub use crate::core::format::FixedFormat;
 pub use crate::core::manifold::{geodesic_distance, ManifoldType};
 pub use crate::mixing::geodesic::{GeodesicWalk, LabelOrder, WalkLimits};
 pub use mode::domain::DomainHasher;
-pub use mode::speed::SpeedHasher;
 pub use mode::hierarchical::HierarchicalHasher;
+pub use mode::speed::{SpeedHasher, SpeedStream};
 
 // ============================================================================
 // Error type
@@ -64,8 +84,9 @@ pub enum ToponError {
     InvalidDomain,
     /// Underlying g_math overflow during computation.
     MathOverflow,
-    /// Dimension or manifold configuration is invalid — the dimension is zero
-    /// or exceeds [`CoordinateConfig`]'s `MAX_DIMENSION`.
+    /// Dimension, manifold, walk limit, or vector length configuration is
+    /// invalid — e.g. dimension is zero, exceeds [`MAX_DIMENSION`] or the
+    /// format's range, `radius_budget < 0`, or vector dimensions disagree.
     InvalidConfig,
     /// A zero vector cannot be projected onto the target manifold.
     DegenerateVector,
@@ -74,8 +95,8 @@ pub enum ToponError {
     DepthExceeded { max_depth: usize },
 }
 
-impl std::fmt::Display for ToponError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl ::core::fmt::Display for ToponError {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         match self {
             ToponError::InvalidDomain => write!(f, "invalid input"),
             ToponError::MathOverflow => write!(f, "arithmetic overflow"),
@@ -88,7 +109,7 @@ impl std::fmt::Display for ToponError {
     }
 }
 
-impl std::error::Error for ToponError {}
+impl ::core::error::Error for ToponError {}
 
 impl From<g_math::fixed_point::imperative::OverflowDetected> for ToponError {
     fn from(_: g_math::fixed_point::imperative::OverflowDetected) -> Self {
@@ -102,14 +123,14 @@ impl From<g_math::fixed_point::imperative::OverflowDetected> for ToponError {
 
 /// Core geometric hashing trait.
 ///
-/// Maps raw byte input to a `FixedVector` on a Riemannian manifold.
+/// Maps raw byte input to a `FixedVector<T>` on a Riemannian manifold.
 /// All implementations guarantee determinism, boundedness, and zero float.
-pub trait GeometricHash {
+pub trait GeometricHash<T: FixedFormat = Q64_64> {
     /// Human-readable name for this hasher.
     fn name(&self) -> &str;
 
     /// Hash raw bytes to a coordinate vector on the configured manifold.
-    fn hash(&self, input: &[u8]) -> Result<FixedVector<FixedPoint>, ToponError>;
+    fn hash(&self, input: &[u8]) -> Result<FixedVector<T>, ToponError>;
 
     /// Number of components in the output vector.
     fn output_dimension(&self) -> usize;
@@ -122,49 +143,51 @@ pub trait GeometricHash {
 ///
 /// Adds `hash_domain()` which normalizes the domain string (lowercase, trim,
 /// strip trailing dots) before hashing.
-pub trait DomainHash: GeometricHash {
-    fn hash_domain(&self, domain: &str) -> Result<FixedVector<FixedPoint>, ToponError> {
+pub trait DomainHash<T: FixedFormat = Q64_64>: GeometricHash<T> {
+    fn hash_domain(&self, domain: &str) -> Result<FixedVector<T>, ToponError> {
         let normalized = crate::core::normalize::normalize_domain(domain)?;
         self.hash(normalized.as_bytes())
     }
 }
 
-/// Blanket implementation: every `GeometricHash` is also a `DomainHash`.
-impl<T: GeometricHash> DomainHash for T {}
+/// Blanket implementation: every `GeometricHash<T>` is also a `DomainHash<T>`.
+impl<T: FixedFormat, H: GeometricHash<T>> DomainHash<T> for H {}
 
 // ============================================================================
-// Factory functions
+// Factory functions (default Q64_64 format)
 // ============================================================================
 
-/// Create the default domain hasher (irrational mixing, S^128).
+/// Create the default domain hasher (irrational mixing, `S^128`, `Q64.64`).
 ///
 /// Infallible: the default [`CoordinateConfig`] is always valid (pinned by
 /// `default_config_is_valid`).
 ///
-/// Note that S^128 is the *quality* default, not the fast one — it makes 129
-/// passes over the input. For throughput-sensitive callers, construct a
+/// Note that `S^128` is the *quality* default, not the fastest one — it makes
+/// 129 passes over the input. For throughput-sensitive callers, construct a
 /// [`DomainHasher`] at a smaller dimension, or use [`speed_hasher`].
-pub fn domain_hasher() -> DomainHasher {
-    DomainHasher::new(CoordinateConfig::default())
+pub fn domain_hasher() -> DomainHasher<Q64_64> {
+    DomainHasher::<Q64_64>::new(CoordinateConfig::default())
         .expect("the default CoordinateConfig is always valid")
 }
 
-/// Create a speed-optimized hasher for arbitrary byte input.
+/// Create a `Q64.64` speed-optimized hasher for arbitrary byte input.
 ///
 /// # Errors
 ///
 /// [`ToponError::InvalidConfig`] if `config` fails [`CoordinateConfig::validate`].
-pub fn speed_hasher(config: CoordinateConfig) -> Result<SpeedHasher, ToponError> {
-    SpeedHasher::new(config)
+pub fn speed_hasher(config: CoordinateConfig) -> Result<SpeedHasher<Q64_64>, ToponError> {
+    SpeedHasher::<Q64_64>::new(config)
 }
 
-/// Create a hierarchical hasher for tree-structured input.
+/// Create a `Q64.64` hierarchical hasher for tree-structured input.
 ///
 /// # Errors
 ///
 /// [`ToponError::InvalidConfig`] if `config` fails [`CoordinateConfig::validate`].
-pub fn hierarchical_hasher(config: CoordinateConfig) -> Result<HierarchicalHasher, ToponError> {
-    HierarchicalHasher::new(config)
+pub fn hierarchical_hasher(
+    config: CoordinateConfig,
+) -> Result<HierarchicalHasher<Q64_64>, ToponError> {
+    HierarchicalHasher::<Q64_64>::new(config)
 }
 
 #[cfg(test)]

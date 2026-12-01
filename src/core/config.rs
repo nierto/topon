@@ -8,8 +8,7 @@ use crate::ToponError;
 /// Every output dimension consumes one `√p` constant from g_math's prime
 /// table, which holds 1,145 primes (indices `0..=1144`, up to 9,973). A
 /// sphere of dimension `d` needs `d + 1` constants, so `1144` is the largest
-/// dimension that is valid on *every* manifold. See
-/// [`crate::core::constants::MAX_PRIME_INDEX`].
+/// dimension that is valid on *every* manifold.
 pub const MAX_DIMENSION: usize = 1144;
 
 /// Configuration for coordinate generation.

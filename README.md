@@ -39,20 +39,25 @@ adversarial-collision claims. It is a coordinate system for data.
 
 ## Public build surface
 
-Four items; everything beneath them is internal.
+Four items; everything beneath them (`core/`, `mixing/`) is crate-private.
 
-- **`GeometricHash`** — the core trait. `hash(&[u8]) -> Result<FixedVector<FixedPoint>, ToponError>`,
-  plus `output_dimension()` and `manifold_type()`. `topon::FixedPoint` is the
-  g_math format this build hashes in (`Q64_64` by default; see precision
-  profiles below).
-- **`DomainHash`** — blanket-implemented for every `GeometricHash`, adding
-  `hash_domain(&str)` which normalizes (lowercase, trim, strip trailing dots)
-  before hashing.
-- **The three hashers** — `DomainHasher`, `SpeedHasher`, `HierarchicalHasher`,
-  each constructed from a `CoordinateConfig { dimension, manifold_type }`.
-- **`eval`** — the metrics harness: collision, distribution, inter-dimension
-  correlation, effective dimensionality, avalanche. All distances geodesic,
-  never chordal.
+- **`GeometricHash<T = Q64_64>`** — the core trait.
+  `hash(&[u8]) -> Result<FixedVector<T>, ToponError>`, plus
+  `output_dimension()` and `manifold_type()`. Every hasher is generic over any
+  `g_math` format implementing `FixedFormat` (`Fixed<i32, F>` for `2..=30`,
+  `Q16_16`, `Q32_32`, `Q64_64`, `Q128_128`, `Q256_256`), defaulting to
+  `Q64_64` (`topon::FixedPoint`). Multiple formats coexist in one binary.
+- **`DomainHash<T = Q64_64>`** — blanket-implemented for every
+  `GeometricHash<T>`, adding `hash_domain(&str)` which normalizes (lowercase,
+  trim, strip trailing dots) before hashing.
+- **The three hashers** — `DomainHasher<T>`, `SpeedHasher<T>` (plus streaming
+  `SpeedStream`), and `HierarchicalHasher<T>`, each constructed from a
+  `CoordinateConfig { dimension, manifold_type }`.
+- **`eval`** *(default feature `eval`)* — the metrics harness: collision,
+  distribution, inter-dimension correlation, effective dimensionality,
+  avalanche. All distances geodesic, never chordal. Disable `eval`
+  (`--no-default-features`) for a `#![no_std]` + `alloc` core with zero `std`
+  imports and zero floating-point tokens inside `topon`.
 
 ## Modes
 
@@ -70,7 +75,8 @@ state via the expanding map `x ← frac(x·√P + injection)` — `O(len + dim)`
 zero transcendentals in the absorb loop and one `sin()` per output dimension.
 The map is a beta-transformation with irrational base: ergodic, Lyapunov
 exponent `ln(√P) > 0`, so a one-byte change anywhere avalanches rather than
-decays.
+decays. Supports incremental streaming (`SpeedHasher::streaming()` →
+`update()` / non-mutating `finalize()`) with bit-identical output.
 
 ### Hierarchical mode — `HierarchicalHasher`
 
@@ -85,23 +91,31 @@ outward via `exp_map`. Two label orders: root-last for domain names
 ```rust
 use topon::{domain_hasher, DomainHash};
 
-let hasher = domain_hasher();                       // S^128, infallible
+let hasher = domain_hasher();                       // S^128, Q64.64, infallible
 let coords = hasher.hash_domain("example.geo")?;
 ```
 
 ```rust
-use topon::{CoordinateConfig, GeometricHash, ManifoldType, SpeedHasher};
+use topon::{CoordinateConfig, GeometricHash, ManifoldType, SpeedHasher, Q64_64};
 
 let config = CoordinateConfig::new(16, ManifoldType::Sphere)?;
-let hasher = SpeedHasher::new(config)?;
+let hasher = SpeedHasher::<Q64_64>::new(config)?;
 let coords = hasher.hash(b"arbitrary bytes")?;
+
+// Streaming produces bit-identical output (and allows mid-stream snapshots):
+let mut stream = hasher.streaming();
+stream.update(b"arbitrary ");
+stream.update(b"bytes");
+assert_eq!(stream.finalize()?, coords);
 ```
 
 ```rust
-use topon::{CoordinateConfig, HierarchicalHasher, ManifoldType, geodesic_distance};
+use topon::{CoordinateConfig, Fixed, GeometricHash, HierarchicalHasher, ManifoldType, geodesic_distance};
 
+// Pick any g_math precision format at the type level — e.g. Q22.10 alongside Q64.64:
+type Q22_10 = Fixed<i32, 10>;
 let config = CoordinateConfig::new(16, ManifoldType::Hyperbolic)?;
-let tax = HierarchicalHasher::taxonomy(config)?;
+let tax = HierarchicalHasher::<Q22_10>::taxonomy(config)?;
 
 let parent = tax.hash(b"science")?;
 let child  = tax.hash(b"science/physics")?;
@@ -134,10 +148,11 @@ Use both, for different questions.
 
 **Determinism here is structural, not disciplined.** It does not come from
 being careful with floating point — it comes from there being none. `core/`,
-`mixing/`, `mode/` and `compat` contain no `f32` or `f64` token at all, so
-there is no rounding-mode, FMA-contraction, or x87-extended-precision variance
-to control. The only `f64` in the crate is in `eval`'s collision *reporting*,
-which describes numbers like 2^1024 in log₂ space and never touches a hash.
+`mixing/`, `mode/`, `compat`, and `lib.rs` contain no `f32` or `f64` token at
+all, so there is no rounding-mode, FMA-contraction, or x87-extended-precision
+variance to control. The only `f64` in the crate is in `eval`'s collision
+*reporting* and table formatting (behind the optional `eval` feature), which
+never touches a hash.
 
 **Uniformity is inherited from a theorem, not tuned empirically.** Weyl's
 equidistribution theorem gives that `{n·α mod 1}` is equidistributed for
@@ -146,16 +161,18 @@ across dimensions, because square roots of distinct primes are algebraically
 independent. The output fills the product space; it is not fitted to do so.
 
 **`sin()` is a bounding operation, not a decoration.** The accumulator grows
-without bound under irrational multiplication; folding through `sin()` maps it
-into (−1, 1) while preserving density and non-periodicity. Boundedness is what
-makes projection onto a manifold well-defined.
+without bound under irrational multiplication; `wave_fold()` reduces the
+integer part modulo 512 (`[-256, 256)`, ~81.5 full periods of `2π`) while
+preserving every fractional bit before folding through `sin()` into `(-1, 1)`.
+Boundedness makes manifold projection well-defined and keeps every fold inside
+`g_math`'s fast compute-tier trig engine across every format and dimension.
 
 **Expanding maps survive fixed point; contracting ones do not.** Speed mode
 uses `x ← frac(x·√P)`, which in Q-format storage is exactly multiplicative
 (Knuth) integer hashing. Piecewise-linear chaotic maps like the tent map shift
 in a zero bit per iteration and collapse to zero in exact binary arithmetic.
-`tests/basic.rs::speed_hasher_avalanche_floor` is the regression test for that
-failure, which a previous mixer exhibited.
+`tests/basic.rs::core_invariants_across_all_formats` enforces the avalanche
+floor across all six formats.
 
 **Trees fit hyperbolic space because volume grows exponentially with radius.**
 A branching hierarchy needs room that grows like its node count. Euclidean
@@ -165,8 +182,9 @@ configured manifold.
 
 **Ancestry monotonicity is a test, not an aspiration.** `d(parent, child) <
 d(parent, unrelated)` is pinned in `tests/hierarchical.rs::ancestry_monotonicity`
-across six taxonomy cases, alongside sibling separation and branch containment.
-Treat those tests as the specification of the geometry.
+across six taxonomy cases at both `Q22.10` and `Q64.64`, alongside sibling
+separation and branch containment. Treat those tests as the specification of
+the geometry.
 
 **A path deeper than the cap is an upstream bug, so it fails loudly.** Walks
 return `ToponError::DepthExceeded` rather than truncating. Silent truncation
@@ -176,7 +194,7 @@ the library rather than found in the data.
 **The walk radius budget is arithmetic necessity, not a tunable.** The
 hyperboloid time component is `cosh(r)`, which grows exponentially in `r`,
 while fixed-point range grows linearly in bits. At Q22.10 `cosh(r)` overflows
-near r ≈ 15.2. The default budget of 12 bounds the walk at every profile; the
+near r ≈ 15.2. The default budget of 12 bounds the walk at every format; the
 harmonic step schedule uses at most H₈ ≈ 2.72 of it, so the clamp is a safety
 invariant rather than something normal operation encounters.
 
@@ -185,22 +203,21 @@ reciprocal-multiply.** Because `ManifoldType::Euclidean` is a pass-through, it
 isolates mixing exactly: sphere projection measured 25–75% of total hash time.
 A fixed-point division costs roughly 200 multiplies, so `normalized()`'s
 per-component division was the bottleneck. Computing `1/‖v‖` once via
-`inv_sqrt` and multiplying made speed mode at S^128 1.9× faster.
+`try_inv_sqrt` and multiplying made speed mode at S^128 1.9× faster.
 
-**Hash output is a public contract, and the contract is enforced.**
-`tests/golden.rs` pins fingerprints for all three modes, all three manifolds,
-the compat surface and the normalization path. A determinism test that hashes
-twice in one process cannot detect an algorithm change; golden vectors can, and
-this suite has been verified to fail when the fold period is perturbed.
+**Hash output is a public contract, and the contract is enforced across all
+formats.** `tests/golden.rs` pins fingerprints for all three modes, all three
+manifolds, the compat surface, and normalization across all six formats
+(`Q22.10`, `Q16.16`, `Q32.32`, `Q64.64`, `Q128.128`, `Q256.256`) in every test
+run.
 
-**Precision is a compile-time property of the output, not of the API.** The
-same input under `GMATH_PROFILE=realtime` and `=embedded` produces different
-coordinates. Coordinates are comparable only between builds at the same
-profile. This is a consequence of storing them at all: a Q16.16 value cannot
-hold a Q64.64 position.
+**Precision is a type property of the output.** The same input hashed as
+`Q16_16` and `Q64_64` produces different coordinates, and the Rust type system
+prevents accidentally mixing them in `geodesic_distance()`.
 
 **Nothing in the safe API panics.** Every constructor validates its
-`CoordinateConfig` and returns `ToponError::InvalidConfig`; the crate carries
+`CoordinateConfig`, format range, and `WalkLimits`; `geodesic_distance`,
+`walk_step`, and `finish` validate dimensions and labels; the crate carries
 `#![forbid(unsafe_code)]`. The single `expect` is in `domain_hasher()`, on a
 hardcoded default whose validity is pinned by a test.
 
@@ -213,12 +230,12 @@ or normalization even when the code still compiles.
 - Until 1.0, output may change between releases. **Any release that changes
   output for any input bumps the minor version**; patch releases are
   bit-identical.
-- From 1.0, changed output for the same `(input, config, GMATH_PROFILE)` is a
-  breaking change requiring a major bump.
-- Output always depends on the compile-time profile. Values are comparable only
-  across builds using the same one.
+- From 1.0, changed output for the same `(input, config, T)` is a breaking
+  change requiring a major bump.
+- Coordinates are comparable only across the same format `T` (enforced by the
+  type system).
 
-`tests/golden.rs` enforces this. If it fails, output moved.
+`tests/golden.rs` enforces this for all six formats. If it fails, output moved.
 
 ## Capabilities
 
@@ -230,37 +247,36 @@ or normalization even when the code still compiles.
 | **Euclidean** R^n | Flat space | Polynomial in radius | dim |
 | **Hyperbolic** H^n | Hyperboloid `x₀² − Σxᵢ² = 1` | Exponential in radius | dim + 1 |
 
-**Collision space.** Each hash occupies a distinct position; as dimension
-grows, collision becomes combinatorially infeasible.
+**Collision space** (`DomainHasher` full-dimension capacity; note that
+`SpeedHasher` absorbs into a fixed 8-lane sponge, capping its internal state at
+`min(dim, 8) × frac_bits` bits).
 
-| Profile | Bits/component | Dim 8 | Dim 16 | Dim 128 |
+| Format | Bits/component | Dim 8 | Dim 16 | Dim 128 |
 |---|---|---|---|---|
-| Compact (Q32.32) | 32 | 2^256 | 2^512 | 2^4096 |
-| **Embedded (Q64.64)** | **64** | **2^512** | **2^1024** | **2^8192** |
-| Balanced (Q128.128) | 128 | 2^1024 | 2^2048 | 2^16384 |
+| `Q32_32` | 32 | 2^256 | 2^512 | 2^4096 |
+| **`Q64_64`** (default) | **64** | **2^512** | **2^1024** | **2^8192** |
+| `Q128_128` | 128 | 2^1024 | 2^2048 | 2^16384 |
 
-At the recommended configuration (Q64.64, dim 16) the birthday bound is 2^512.
-At dim 8 it is 2^256, matching SHA-256's output space.
+At the recommended configuration (`Q64_64`, dim 16) the birthday bound is 2^512
+(and 2^256 for `SpeedHasher`'s 8-lane sponge). At dim 8 it is 2^256, matching
+SHA-256's output space.
 
-**Precision profiles.** Selected at compile time via `GMATH_PROFILE`; `build.rs`
-turns it into a `cfg` and into the `topon::FixedPoint` type alias, so changing
-it triggers a rebuild. Since g_math 0.7 the format is a type and g_math reads
-no environment: topon's `build.rs` keeps the variable and maps it to the type.
-On `realtime`, `GMATH_FRAC_BITS` (2..=30, default 16) sets the split, as in
-g_math 0.6.
+**Precision formats.** Any valid `g_math::fixed_point::Fixed<S, F>` type
+implements `FixedFormat` and can be used directly (including multiple formats
+in the same binary):
 
-| Value | Format | |
+| Type | Format | |
 |---|---|---|
-| `realtime` | Q16.16 (`Fixed<i32, GMATH_FRAC_BITS>`) | narrowest, fastest |
-| `compact` / `fast` | Q32.32 (`Q32_32`) | |
-| `embedded` | Q64.64 (`Q64_64`) | **default and recommended** |
-| `balanced` | Q128.128 (`Q128_128`) | |
-| `scientific` | Q256.256 (`Q256_256`) | widest |
+| `Fixed<i32, F>` (`2..=30`) | e.g. `Fixed<i32, 10>` (Q22.10), `Q16_16` | narrowest, fastest |
+| `Q32_32` | Q32.32 | |
+| `Q64_64` | Q64.64 (`topon::FixedPoint`) | **default and recommended** |
+| `Q128_128` | Q128.128 | |
+| `Q256_256` | Q256.256 | widest |
 
 **Evaluation harness.**
 
 ```bash
-GMATH_PROFILE=embedded cargo run --release --example compare
+cargo run --release --example compare
 ```
 
 ## Performance
@@ -269,43 +285,45 @@ GMATH_PROFILE=embedded cargo run --release --example compare
 transcendentals costs roughly two orders of magnitude against a bit-mixing hash
 like BLAKE3. Budget accordingly.
 
-Measured on x86-64, `GMATH_PROFILE=embedded` (Q64.64), `--release`. Reproduce:
+Measured on x86-64, `Q64_64`, `--release`, `g_math 0.7.6`. Reproduce:
 
 ```bash
-GMATH_PROFILE=embedded cargo run --release --example bench
+cargo run --release --example bench
 ```
 
-**Per-hash latency** (20-byte input, sphere):
+**Per-hash latency** (`Q64_64`, 20-byte input, sphere):
 
 | Dimension | Domain mode | Speed mode |
 |---|---|---|
-| S^8 | 29.9 µs | 9.0 µs |
-| S^16 | 54.9 µs | 13.8 µs |
-| S^32 | 104.1 µs | 23.3 µs |
-| S^128 | 13,155 µs | 81.4 µs |
+| S^8 | 23.2 µs | 6.3 µs |
+| S^16 | 42.6 µs | 9.7 µs |
+| S^32 | 81.8 µs | 16.4 µs |
+| S^128 | 321.4 µs | 58.7 µs |
 
-At S^16 that is ~18.3k domain hashes/sec and ~72.6k speed hashes/sec; at the
-S^128 default, ~75/sec and ~12.3k/sec.
+At S^16 that is ~23.3k domain hashes/sec and ~102.4k speed hashes/sec; at the
+S^128 default, ~3.1k/sec and ~14.4k/sec.
 
-**Domain mode at S^128 is slow on g_math 0.7** (330.8 µs on g_math 0.6.1).
-Its `sin()` folds are correctly rounded since 0.7, and at Q64.64 an argument of
-magnitude 2^32 or more costs ~31 µs against ~0.4 µs below 2^24. At S^128 the
-per-dimension √p reaches ~26.8, so the accumulator regularly passes 2^32
-before a fold; at S^32 and below it rarely does. Because the result is
-correctly rounded, a faster large-argument `sin` in g_math will speed this up
-with bit-identical hashes. Until then, prefer S^16 or speed mode where
-throughput matters.
+**Across formats on S^16** (20-byte input, all in one binary):
 
-**Bulk throughput** (speed mode, S^16): 3.4 MB/s at 64 B, rising to ~5.5 MB/s
-once the per-dimension squeeze amortizes (16 KB and above).
+| Format | Domain mode | Speed mode |
+|---|---:|---:|
+| `Fixed<i32, 10>` (Q22.10) | 11.2 µs | 3.2 µs |
+| `Q16_16` | 11.0 µs | 3.2 µs |
+| `Q32_32` | 11.8 µs | 3.4 µs |
+| `Q64_64` | 42.7 µs | 9.8 µs |
+| `Q128_128` | 371.7 µs | 95.5 µs |
+| `Q256_256` | 3,084.0 µs | 587.5 µs |
 
-**Hierarchical mode** (H^16, three-level path): 49.2 µs for a full path hash
-versus 17.5 µs for an incremental leaf step on an already-walked prefix — 2.8×
-per token, widening with depth and fan-out.
+**Bulk throughput** (`Q64_64`, speed mode, S^16): 5.11 MB/s at 64 B, rising to
+~19.2 MB/s once the per-dimension squeeze amortizes (16 KB and above).
+
+**Hierarchical mode** (`Q64_64`, H^16, three-level path): 41.6 µs for a full
+path hash versus 15.1 µs for an incremental leaf step on an already-walked
+prefix — 2.7× per token, widening with depth and fan-out.
 
 Domain mode is `O(dimension × input length)`: one Weyl accumulator per output
 component. Speed mode is `O(input length + dimension)`, which is why its
-advantage grows with dimension (3.3× at S^8, 4.5× at S^32).
+advantage grows with dimension (3.7× at S^8, 5.5× at S^128).
 
 ## Limits worth knowing
 
@@ -315,14 +333,17 @@ advantage grows with dimension (3.3× at S^8, 4.5× at S^32).
 - **Construct hashers once and reuse them.** The constructor precomputes one
   square root per output dimension; `DomainHasher::new` at S^128 costs ~3 ms.
 - **`dimension` is capped at `MAX_DIMENSION` = 1144**, the size of `g_math`'s
-  prime table. Zero or larger returns `ToponError::InvalidConfig`.
+  prime table (and further bounded by the format's integer range on narrow
+  `Fixed<i32, F>` splits). Zero or larger returns `ToponError::InvalidConfig`.
+- **`SpeedHasher` internal state is 8 lanes (`8 × frac_bits` bits).** At
+  `Q64_64` that is 512 bits (birthday bound 2^256); at `Q16_16` or `Q22.10` it
+  is 128 or 80 bits regardless of output dimension.
 - **Hierarchy depth is capped at 8 by default.** Deeper paths return
   `DepthExceeded`; raise it via `WalkLimits` only with the `cosh(r)` range
   argument above in mind.
-- **Coordinates are not portable across profiles.** Same input, different
-  `GMATH_PROFILE`, different output.
-- **Switching profiles needs a clean incremental cache**
-  (`rm -rf target/*/incremental/`), or stale `cfg` artifacts can crash the build.
+- **`no_std` status.** With `--no-default-features` (disabling `eval`), core
+  `topon` compiles `#![no_std]` + `alloc` with zero `std` imports or `f64`
+  tokens; bare-metal `no_std` targets await upstream `g_math` `no_std` support.
 
 ## Collaborate
 

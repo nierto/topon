@@ -1,5 +1,7 @@
 //! Domain name normalization.
 
+use alloc::string::{String, ToString};
+
 use crate::ToponError;
 
 /// Normalize a domain name: lowercase, trim whitespace, strip trailing dots.

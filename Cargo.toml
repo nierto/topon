@@ -1,6 +1,6 @@
 [package]
 name = "topon"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 # Driven by `usize::is_multiple_of` (core/equidistribution.rs), stabilized in
 # 1.87. Not verified by CI — bump deliberately if an older toolchain must build.
@@ -16,6 +16,13 @@ keywords = ["hash", "fixed-point", "manifold", "hyperbolic", "deterministic"]
 categories = ["algorithms", "mathematics", "data-structures"]
 exclude = ["CLAUDE.md", ".claude/"]
 
+[features]
+default = ["eval"]
+# Evaluation harness (geodesic metrics, collision analysis, comparison tables).
+# The only part of topon that uses `std` or `f64` reporting; disabling it leaves
+# core topon `#![no_std]` + `alloc` with zero floating-point tokens.
+eval = []
+
 [dependencies]
 # Published crate, NOT `path = "../gMath"`. A path dependency is a DISTINCT
 # crate from the registry one even at an identical version, so any consumer
@@ -30,17 +37,14 @@ exclude = ["CLAUDE.md", ".claude/"]
 # For cross-repo work against an unpublished gMath, add a [patch.crates-io] to
 # the CONSUMING binary's manifest — that unifies the entire graph — rather than
 # reintroducing a path dependency here.
-g_math = "0.7.3"
+g_math = "0.7.7"
 
 [dev-dependencies]
 # None — all tests use real g_math computation
 
-[lints.rust.unexpected_cfgs]
-level = "warn"
-check-cfg = [
-    'cfg(table_format, values("q16_16", "q32_32", "q64_64", "q128_128", "q256_256", "q512_512"))',
-    'cfg(q16_16)', 'cfg(q32_32)', 'cfg(q64_64)', 'cfg(q128_128)', 'cfg(q256_256)', 'cfg(q512_512)',
-]
+[[example]]
+name = "compare"
+required-features = ["eval"]
 
 [profile.release]
 debug = false

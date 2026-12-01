@@ -1,17 +1,16 @@
 //! Run all three hashing modes against a shared test set and compare metrics.
 //!
 //! Usage:
-//!     export GMATH_PROFILE=embedded    # Q64.64 — recommended
-//!     cargo run --example compare
+//!     cargo run --release --example compare
 
-use topon::{eval, CoordinateConfig, GeometricHash, LabelOrder, ManifoldType, WalkLimits};
-use topon::mode::domain::DomainHasher;
-use topon::mode::speed::SpeedHasher;
-use topon::mode::hierarchical::HierarchicalHasher;
+use topon::{
+    eval, CoordinateConfig, DomainHasher, GeometricHash, HierarchicalHasher, LabelOrder,
+    ManifoldType, SpeedHasher, WalkLimits, Q64_64,
+};
 
 fn main() {
-    println!("Topon — Geodineum Geometric Hash Library");
-    println!("========================================");
+    println!("Topon — Geodineum Geometric Hash Library (Q64.64)");
+    println!("=================================================");
     println!();
 
     let dim = 16;
@@ -35,9 +34,9 @@ fn main() {
         manifold_type: ManifoldType::Sphere,
     };
 
-    let sphere_hashers: Vec<Box<dyn GeometricHash>> = vec![
-        Box::new(DomainHasher::new(sphere_config.clone()).unwrap()),
-        Box::new(SpeedHasher::new(sphere_config.clone()).unwrap()),
+    let sphere_hashers: Vec<Box<dyn GeometricHash<Q64_64>>> = vec![
+        Box::new(DomainHasher::<Q64_64>::new(sphere_config.clone()).unwrap()),
+        Box::new(SpeedHasher::<Q64_64>::new(sphere_config.clone()).unwrap()),
     ];
 
     let mut sphere_results = Vec::new();
@@ -62,14 +61,14 @@ fn main() {
     // ("x.x.x.x.x.x.x.x.com") to stress deep hierarchies, which exceeds the
     // default depth cap of 8. Raise the cap for this comparison so every mode
     // is scored on the identical corpus — in production, DepthExceeded is the
-    // correct response to an over-deep path (see mixing::geodesic docs).
-    let hyper_limits = WalkLimits { max_depth: 12, ..WalkLimits::default() };
+    // correct response to an over-deep path.
+    let hyper_limits = WalkLimits::<Q64_64> { max_depth: 12, ..WalkLimits::default() };
 
-    let hyper_hashers: Vec<Box<dyn GeometricHash>> = vec![
-        Box::new(DomainHasher::new(hyper_config.clone()).unwrap()),
-        Box::new(SpeedHasher::new(hyper_config.clone()).unwrap()),
+    let hyper_hashers: Vec<Box<dyn GeometricHash<Q64_64>>> = vec![
+        Box::new(DomainHasher::<Q64_64>::new(hyper_config.clone()).unwrap()),
+        Box::new(SpeedHasher::<Q64_64>::new(hyper_config.clone()).unwrap()),
         Box::new(
-            HierarchicalHasher::with_options(
+            HierarchicalHasher::<Q64_64>::with_options(
                 hyper_config.clone(),
                 b'.',
                 LabelOrder::RootLast,
@@ -97,9 +96,9 @@ fn main() {
         manifold_type: ManifoldType::Euclidean,
     };
 
-    let euclid_hashers: Vec<Box<dyn GeometricHash>> = vec![
-        Box::new(DomainHasher::new(euclid_config.clone()).unwrap()),
-        Box::new(SpeedHasher::new(euclid_config.clone()).unwrap()),
+    let euclid_hashers: Vec<Box<dyn GeometricHash<Q64_64>>> = vec![
+        Box::new(DomainHasher::<Q64_64>::new(euclid_config.clone()).unwrap()),
+        Box::new(SpeedHasher::<Q64_64>::new(euclid_config.clone()).unwrap()),
     ];
 
     let mut euclid_results = Vec::new();
@@ -114,5 +113,5 @@ fn main() {
     println!();
     println!("================================================================");
     println!();
-    eval::print_collision_analysis(dim as u32, ManifoldType::Sphere, 253);
+    eval::print_collision_analysis::<Q64_64>(dim as u32, ManifoldType::Sphere, 253);
 }

@@ -2,9 +2,104 @@
 
 All notable changes to topon are documented here.
 
-Versioning tracks hash output as well as API (see "Hash stability policy" in
+Versioning tracks hash output as well as API (see "Contract" in
 the README): any release that changes hash output for any input bumps the
 minor version; patch releases are bit-identical.
+
+## 0.4.0 — 2026-12-01
+
+### Breaking / Changed
+
+- **Precision formats are now Rust types, not compile-time env vars.**
+  Removed `build.rs` and `GMATH_PROFILE` / `GMATH_FRAC_BITS`. Every hasher,
+  trait, and helper (`GeometricHash<T>`, `DomainHash<T>`, `DomainHasher<T>`,
+  `SpeedHasher<T>`, `HierarchicalHasher<T>`, `GeodesicWalk<T>`,
+  `WalkLimits<T>`, `geodesic_distance<T>`, `eval::evaluate_hasher<T>`) is
+  generic over any supported `g_math` format via the sealed `FixedFormat`
+  trait, defaulting to `Q64_64` (`pub type FixedPoint = Q64_64`). Multiple
+  precision formats (e.g., `Fixed<i32, 10>` for vocabulary embeddings and
+  `Q64_64` for domains) now coexist in one binary with zero incremental-cache
+  hazards.
+- **Hash output moved (bounded trigonometric fold) — fixes 48× Domain S^128
+  cliff.** `wave_fold()` now reduces the integer part modulo 512 (signed
+  `[-256, 256)`, ~81.5 full periods of `2π`) while preserving every
+  fractional bit before calling `try_sin()`. This keeps every `sin()` call
+  inside `g_math`'s fast compute-tier engine across every format and
+  dimension:
+  - `DomainHasher` at `S^128` (Q64.64): **15.5 ms → 321.4 µs (48.3× faster,
+    3,132 hashes/sec)**, and at `S^16` (Q32.32): **1.09 ms → 11.8 µs (~92×
+    faster)**.
+  - `SpeedHasher` vectors at `S^8` and `S^16` stay bit-identical to 0.3.1.
+  - Golden vectors are now pinned for **all six formats** (`Q22.10`,
+    `Q16.16`, `Q32.32`, `Q64.64`, `Q128.128`, `Q256.256`) in a single
+    `cargo test` run (`tests/golden.rs`).
+- **g_math 0.7.3 → 0.7.7** (output bit-identical across 0.7.6 → 0.7.7 on all six formats).
+- **Tightened public surface.** `core` and `mixing` are now `pub(crate)` so
+  only the documented public build surface (`GeometricHash`, `DomainHash`,
+  the three hashers + `SpeedStream`, `FixedFormat` + format re-exports,
+  `CoordinateConfig`, `ManifoldType`, `geodesic_distance`, `GeodesicWalk`,
+  `LabelOrder`, `WalkLimits`, `ToponError`, `compat`, and `eval`) is exposed.
+- **`#![no_std]` + `alloc` core (`eval` feature).** `eval` is now gated behind
+  the default `eval` Cargo feature. With `--no-default-features`, core `topon`
+  compiles `#![no_std]` + `alloc` with zero `std` imports and zero `f32`/`f64`
+  tokens anywhere inside `topon` (bare-metal target compilation still awaits
+  upstream `g_math` `no_std` support).
+
+### Added
+
+- **Streaming API for `SpeedHasher`**: `SpeedHasher::streaming()` returns a
+  cloneable `SpeedStream` with `update(&mut self, &[u8])` and non-mutating
+  `finalize(&self)` (allowing mid-stream prefix snapshots), bit-identical to
+  one-shot `hash()`.
+- **`compat::domain_to_coordinates_as::<T>()`** alongside
+  `compat::domain_to_coordinates()` (Q64.64).
+- **`Clone`/`Debug` derives** on `DomainHasher`, `SpeedHasher`,
+  `HierarchicalHasher`, `SpeedStream`, `EvalResult`, `CollisionAnalysis`;
+  `Debug`/`PartialEq`/`Eq` on `GeodesicWalk` and `WalkLimits`; `Hash` on
+  `LabelOrder`.
+
+### Performance
+
+- **Zero-allocation modular wrapping (`core::wrapping`)**: replaced per-op
+  heap `Vec<u8>` allocation in `truncate()` with native wrapping integer ops
+  on `i32`/`i64`/`i128` and fixed stack buffers on `I256`/`I512`.
+- **Two-instruction `frac(x)`**: computed directly via bit shifts on the raw
+  two's-complement storage word (panic-free across all values, including
+  values outside `i32`).
+- **Stack-chunked `IrrationalMixer`**: processes input in 64-byte stack chunks
+  instead of allocating an `O(input.len())` intermediate `Vec`.
+- **Faster `HierarchicalHasher` hot path**: precomputes harmonic step sizes
+  `1 / (d + 1)` at construction (eliminating one fixed-point division per
+  `walk_step`) and removes redundant `Vec` copies in `finish()` and
+  `project_to_manifold()`.
+- Measured on x86-64 (Q64.64, `--release`, `g_math 0.7.6` vs 0.3.1 baseline
+  on the same machine): Domain S^16 **1.8× faster** (42.6 µs), Domain S^128
+  **48.3× faster** (321.4 µs), Speed S^16 **2.0× faster** (9.7 µs, 102k/s),
+  Speed bulk **3.5× faster** (19.2 MB/s), Hierarchical H^16 **1.7–1.8×
+  faster** (41.6 µs full / 15.1 µs leaf step).
+
+### Fixed
+
+- **Eliminated remaining safe-API panics**:
+  - `WalkLimits` rejects negative `radius_budget` (`ToponError::InvalidConfig`).
+  - `HierarchicalHasher::walk_step` / `finish` reject mismatched-dimension
+    `GeodesicWalk`s (`InvalidConfig`) and empty labels (`InvalidDomain`), and
+    use checked arithmetic throughout `build_tangent` and `hyperboloid_lift`
+    (`MathOverflow`).
+  - `geodesic_distance` validates matching vector lengths and minimum ambient
+    dimension (`InvalidConfig`).
+  - `sqrt_nth_prime` and `ChaoticMixer::new` return `InvalidConfig` instead of
+    panicking on narrow integer splits like `Fixed<i32, 24>`.
+  - `eval::evaluate_hasher` rejects empty domain slices (`InvalidDomain`) and
+    uses checked arithmetic throughout.
+- **`eval` accuracy fixes**:
+  - `eval::collision_analysis` now reads `T::FRAC_BITS` directly (fixing
+    custom splits like `Fixed<i32, 10>` previously misreported as 16 bits) and
+    reports `SpeedHasher`'s 8-lane internal sponge capacity
+    (`log2_speed_sponge_positions`).
+  - `eval::max_abs_correlation` now strides deterministically across all
+    dimension pairs rather than only checking dimensions 0 and 1 on wide
+    configs.
 
 ## 0.3.1 — 2026-11-22
 

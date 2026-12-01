@@ -6,17 +6,17 @@
 //! [-1, 1]. Across dimensions, algebraic independence of `√p₁, √p₂, ...` for
 //! distinct primes guarantees joint equidistribution on the product space.
 //!
-//! This module formalizes these properties into a reusable accumulator that
-//! every mixing strategy builds upon.
-//!
 //! Note on overflow: accumulator arithmetic deliberately wraps (see
 //! [`super::wrapping`]) — the wrap acts as the modular reduction of the
-//! state. Transcendental folds use the `try_` variants and propagate overflow.
+//! state. Before applying `sin()`, [`wave_fold`] reduces the integer part to
+//! `[-256, 256)` (preserving all `F` fractional bits and ~81.5 full periods of
+//! `2π`) so every fold stays inside `g_math`'s fast compute-tier trig engine
+//! across every format and dimension.
 
 use g_math::fixed_point::imperative::OverflowDetected;
-use crate::FixedPoint;
 
 use super::constants::sqrt_nth_prime;
+use super::format::FixedFormat;
 use super::wrapping::{wrapping_add, wrapping_from_int, wrapping_mul};
 use crate::ToponError;
 
@@ -24,14 +24,15 @@ use crate::ToponError;
 ///
 /// Combines input contributions with a unique irrational constant (√p) and
 /// provides wave-function folding via `sin()` to produce equidistributed output.
-pub struct WeylAccumulator {
+#[derive(Clone, Debug)]
+pub struct WeylAccumulator<T: FixedFormat> {
     /// Current accumulated state.
-    pub state: FixedPoint,
+    pub state: T,
     /// The irrational constant for this dimension: √(p_i).
-    pub irrational: FixedPoint,
+    pub irrational: T,
 }
 
-impl WeylAccumulator {
+impl<T: FixedFormat> WeylAccumulator<T> {
     /// Create a new accumulator for the given dimension index.
     ///
     /// Computes `√p_i` on the spot. Prefer [`WeylAccumulator::with_constant`]
@@ -40,7 +41,8 @@ impl WeylAccumulator {
     /// # Errors
     ///
     /// [`ToponError::InvalidConfig`] if `dim_index` exceeds the prime table
-    /// (see [`super::constants::MAX_PRIME_INDEX`]).
+    /// or `p_i` exceeds the format's integer range.
+    #[allow(dead_code)]
     pub fn new(dim_index: usize) -> Result<Self, ToponError> {
         Ok(Self::with_constant(sqrt_nth_prime(dim_index)?, dim_index))
     }
@@ -48,8 +50,9 @@ impl WeylAccumulator {
     /// Create an accumulator from a precomputed irrational constant.
     ///
     /// Initialized to `√p_i * (i + 1)` — a dimension-dependent seed.
-    pub fn with_constant(irrational: FixedPoint, dim_index: usize) -> Self {
-        let dim_fp = wrapping_from_int((dim_index as i32).wrapping_add(1));
+    #[inline]
+    pub fn with_constant(irrational: T, dim_index: usize) -> Self {
+        let dim_fp = wrapping_from_int::<T>((dim_index as i32).wrapping_add(1));
         WeylAccumulator {
             state: wrapping_mul(irrational, dim_fp),
             irrational,
@@ -61,54 +64,96 @@ impl WeylAccumulator {
     /// `acc = acc * irrational + contribution`
     ///
     /// The irrational multiplier ensures no periodic collisions.
-    #[inline]
-    pub fn absorb(&mut self, contribution: FixedPoint) {
+    #[inline(always)]
+    pub fn absorb(&mut self, contribution: T) {
         self.state = wrapping_add(wrapping_mul(self.state, self.irrational), contribution);
     }
 
-    /// Absorb a contribution, folding via `sin()` every `period` steps.
+    /// Absorb a contribution, folding via [`wave_fold`] every `period` steps.
     ///
     /// Call with `step` as the current iteration index (0-based).
     #[inline]
     pub fn absorb_with_periodic_fold(
         &mut self,
-        contribution: FixedPoint,
+        contribution: T,
         step: usize,
         period: usize,
     ) -> Result<(), OverflowDetected> {
         self.absorb(contribution);
         if (step + 1).is_multiple_of(period) {
-            self.state = self.state.try_sin()?;
+            self.state = wave_fold(self.state)?;
         }
         Ok(())
     }
 
-    /// Fold the accumulated state into (-1, 1) via `sin()`.
+    /// Fold the accumulated state into (-1, 1) via [`wave_fold`].
     ///
     /// This is the "wave function collapse" — the canonical equidistribution
     /// step that maps the unbounded accumulator to a bounded, dense output.
     #[inline]
-    pub fn fold(&self) -> Result<FixedPoint, OverflowDetected> {
-        self.state.try_sin()
+    pub fn fold(&self) -> Result<T, OverflowDetected> {
+        wave_fold(self.state)
     }
 }
 
-/// Wave-function fold: maps any FixedPoint value to (-1, 1) via `sin()`.
+/// Wave-function fold: maps any fixed-point value into `(-1, 1)` via `sin()`.
 ///
-/// This is the fundamental bounding operation. `sin()` is computed at 0 ULP
-/// by g_math, so folding introduces no precision loss.
+/// Reduces the integer part modulo `512` (signed `[-256, 256)`) while keeping
+/// every fractional bit intact before calling `try_sin()`. This spans ~81.5
+/// full periods of `2π` and keeps every call inside `g_math`'s fast
+/// compute-tier trigonometric engine regardless of accumulator magnitude.
 #[inline]
-pub fn wave_fold(x: FixedPoint) -> Result<FixedPoint, OverflowDetected> {
-    x.try_sin()
+pub fn wave_fold<T: FixedFormat>(x: T) -> Result<T, OverflowDetected> {
+    x.reduce_for_trig_val().try_sin_val()
 }
 
 /// Exact fractional part: `frac(x) = x - ⌊x⌋ ∈ [0, 1)`.
 ///
-/// `to_int()` floors toward negative infinity, so this is an exact mod-1
-/// reduction in pure fixed-point arithmetic — zero transcendentals. It is
-/// the bounding step of the expanding multiply-mod-1 map used by the
-/// chaotic mixer.
-#[inline]
-pub fn frac(x: FixedPoint) -> FixedPoint {
-    x - FixedPoint::from_int(x.to_int())
+/// Computed directly via bit shifts on the two's-complement storage word —
+/// zero transcendentals, panic-free over the entire range of `T` (including
+/// values outside `i32`).
+#[inline(always)]
+pub fn frac<T: FixedFormat>(x: T) -> T {
+    x.frac_val()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use g_math::fixed_point::{Fixed, Q16_16, Q32_32, Q64_64, Q128_128, Q256_256};
+
+    fn check_frac<T: FixedFormat>(parse: fn(&str) -> T) {
+        let cases = [
+            ("0", "0"),
+            ("1", "0"),
+            ("-1", "0"),
+            ("3.25", "0.25"),
+            ("-1.25", "0.75"),
+            ("-0.25", "0.75"),
+            ("100.5", "0.5"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(frac(parse(input)), parse(expected), "{} frac({input})", T::format_name());
+        }
+    }
+
+    #[test]
+    fn frac_exact_across_all_formats() {
+        check_frac::<Fixed<i32, 10>>(Fixed::<i32, 10>::from_str);
+        check_frac::<Q16_16>(Q16_16::from_str);
+        check_frac::<Q32_32>(Q32_32::from_str);
+        check_frac::<Q64_64>(Q64_64::from_str);
+        check_frac::<Q128_128>(Q128_128::from_str);
+        check_frac::<Q256_256>(Q256_256::from_str);
+    }
+
+    #[test]
+    fn frac_handles_extreme_values_without_panicking() {
+        // Values far outside i32 range must not panic on wide formats.
+        let huge = Q64_64::from_raw(i128::MAX);
+        let f = frac(huge);
+        assert!(f >= Q64_64::ZERO && f < Q64_64::one());
+        let min = Q64_64::from_raw(i128::MIN);
+        assert_eq!(frac(min), Q64_64::ZERO);
+    }
 }

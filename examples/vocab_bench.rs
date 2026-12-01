@@ -1,16 +1,20 @@
 //! Load-time vocab benchmark — how long does positioning a 150k-token
-//! BPE vocabulary take at inference dimensionality (H^127, ambient 128)?
+//! BPE vocabulary take at inference dimensionality (H^127, ambient 128)
+//! in Q22.10 (`Fixed<i32, 10>`)?
 //!
 //! Compares:
 //!   1. naive — one full `hash()` per leaf path (extrapolated from 5k)
 //!   2. tree walk — one `walk_step` per taxonomy NODE, walks cloned at
 //!      interior nodes (the way a vocabulary loader positions tokens)
 //!
-//! Run: GMATH_PROFILE=realtime GMATH_FRAC_BITS=10 cargo run --release --example vocab_bench
+//! Run:
+//!     cargo run --release --example vocab_bench
 
 use std::time::Instant;
 
-use topon::{CoordinateConfig, GeometricHash, HierarchicalHasher, ManifoldType};
+use topon::{CoordinateConfig, Fixed, GeometricHash, HierarchicalHasher, ManifoldType};
+
+type Q22_10 = Fixed<i32, 10>;
 
 const DIM: usize = 127; // H^(head_dim-1) for head_dim = 128
 const ROOTS: u32 = 30;
@@ -19,7 +23,7 @@ const LEAVES: u32 = 100; // 30 × 50 × 100 = 150,000 paths
 
 fn main() {
     let config = CoordinateConfig { dimension: DIM, manifold_type: ManifoldType::Hyperbolic };
-    let hasher = HierarchicalHasher::taxonomy(config).unwrap();
+    let hasher = HierarchicalHasher::<Q22_10>::taxonomy(config).unwrap();
 
     // ---- naive: full hash per path, over a 5k sample ----
     let naive_sample = 5_000u32;
@@ -42,7 +46,7 @@ fn main() {
     let naive_per_path = naive_elapsed / naive_sample;
     let naive_150k_est = naive_per_path * 150_000;
 
-    println!("naive (full hash per path), {} sample:", naive_sample);
+    println!("naive (full hash per path, Q22.10), {} sample:", naive_sample);
     println!("  {:?} total, {:?}/path", naive_elapsed, naive_per_path);
     println!("  extrapolated 150k: {:.1?}", naive_150k_est);
 
@@ -68,7 +72,7 @@ fn main() {
     let tree_elapsed = t1.elapsed();
 
     println!();
-    println!("tree walk (one step per node), {} paths:", total);
+    println!("tree walk (one step per node, Q22.10), {} paths:", total);
     println!("  {:?} total, {:?}/path", tree_elapsed, tree_elapsed / total as u32);
     println!();
     println!(

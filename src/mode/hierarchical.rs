@@ -15,9 +15,10 @@
 //! rationale.
 
 use g_math::fixed_point::imperative::FixedVector;
-use crate::FixedPoint;
+use g_math::fixed_point::Q64_64;
 
 use crate::core::config::CoordinateConfig;
+use crate::core::format::FixedFormat;
 use crate::core::manifold::ManifoldType;
 use crate::mixing::geodesic::{GeodesicMixer, GeodesicWalk, LabelOrder, WalkLimits};
 use crate::{GeometricHash, ToponError};
@@ -26,12 +27,16 @@ use crate::{GeometricHash, ToponError};
 ///
 /// Always outputs hyperboloid-model coordinates (dim + 1 components)
 /// regardless of the config's manifold type.
-pub struct HierarchicalHasher {
+///
+/// Generic over any supported `g_math` fixed-point format `T`, defaulting to
+/// [`Q64_64`].
+#[derive(Clone, Debug)]
+pub struct HierarchicalHasher<T: FixedFormat = Q64_64> {
     config: CoordinateConfig,
-    mixer: GeodesicMixer,
+    mixer: GeodesicMixer<T>,
 }
 
-impl HierarchicalHasher {
+impl<T: FixedFormat> HierarchicalHasher<T> {
     /// Create with default separator `.` (domain names, root label last).
     ///
     /// # Errors
@@ -70,12 +75,12 @@ impl HierarchicalHasher {
     /// # Errors
     ///
     /// [`ToponError::InvalidConfig`] if `config` fails
-    /// [`CoordinateConfig::validate`].
+    /// [`CoordinateConfig::validate`] or `limits.radius_budget < 0`.
     pub fn with_options(
         config: CoordinateConfig,
         separator: u8,
         order: LabelOrder,
-        limits: WalkLimits,
+        limits: WalkLimits<T>,
     ) -> Result<Self, ToponError> {
         config.validate()?;
         Ok(HierarchicalHasher {
@@ -90,7 +95,7 @@ impl HierarchicalHasher {
     }
 
     /// The configured walk limits.
-    pub fn limits(&self) -> &WalkLimits {
+    pub fn limits(&self) -> &WalkLimits<T> {
         self.mixer.limits()
     }
 
@@ -100,27 +105,45 @@ impl HierarchicalHasher {
     /// [`finish`](Self::finish) this exposes the walk one label at a time, so
     /// a caller positioning a whole taxonomy can clone the walk at interior
     /// nodes and pay one step per tree NODE instead of one full path per leaf.
-    pub fn walk_origin(&self) -> GeodesicWalk {
+    pub fn walk_origin(&self) -> GeodesicWalk<T> {
         self.mixer.walk_origin(self.config.dimension)
     }
 
-    /// Advance an incremental walk by one label.
-    pub fn walk_step(&self, walk: &GeodesicWalk, label: &[u8]) -> Result<GeodesicWalk, ToponError> {
+    /// Advance an incremental walk by one non-empty label.
+    ///
+    /// # Errors
+    ///
+    /// - [`ToponError::InvalidDomain`] if `label` is empty.
+    /// - [`ToponError::InvalidConfig`] if `walk` came from a hasher with a
+    ///   different dimension.
+    /// - [`ToponError::DepthExceeded`] if `walk.depth() >= max_depth`.
+    /// - [`ToponError::MathOverflow`] if hyperbolic arithmetic overflows `T`.
+    pub fn walk_step(
+        &self,
+        walk: &GeodesicWalk<T>,
+        label: &[u8],
+    ) -> Result<GeodesicWalk<T>, ToponError> {
         self.mixer.walk_step(walk, label, self.config.dimension)
     }
 
     /// Finalize an incremental walk (hyperboloid re-projection).
-    pub fn finish(&self, walk: &GeodesicWalk) -> Result<FixedVector<FixedPoint>, ToponError> {
+    ///
+    /// # Errors
+    ///
+    /// - [`ToponError::InvalidConfig`] if `walk` came from a hasher with a
+    ///   different dimension.
+    /// - [`ToponError::MathOverflow`] if re-lifting overflows `T`.
+    pub fn finish(&self, walk: &GeodesicWalk<T>) -> Result<FixedVector<T>, ToponError> {
         self.mixer.finish(walk, self.config.dimension)
     }
 }
 
-impl GeometricHash for HierarchicalHasher {
+impl<T: FixedFormat> GeometricHash<T> for HierarchicalHasher<T> {
     fn name(&self) -> &str {
         "Hierarchical (geodesic walk)"
     }
 
-    fn hash(&self, input: &[u8]) -> Result<FixedVector<FixedPoint>, ToponError> {
+    fn hash(&self, input: &[u8]) -> Result<FixedVector<T>, ToponError> {
         self.mixer.mix_hierarchical(input, self.config.dimension)
     }
 

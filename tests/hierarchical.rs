@@ -1,18 +1,18 @@
-//! Hierarchical-mode hardening suite (mission O15 phase 1).
+//! Hierarchical-mode hardening suite.
 //!
 //! Covers: determinism, ancestry monotonicity, sibling separation, walk
 //! limits (depth cap + radius budget), incremental-walk equivalence, and a
-//! 150k-path collision scan. All tests are written for the realtime Q22.10
-//! profile (tolerances follow tests/basic.rs).
+//! 150k-path collision scan — verified at both Q22.10 (`Fixed<i32, 10>`) and
+//! Q64.64 (`Q64_64`).
 
-use topon::FixedPoint;
-use g_math::fixed_point::imperative::FixedVector;
 use topon::{
-    geodesic_distance, CoordinateConfig, ToponError, GeometricHash, HierarchicalHasher, LabelOrder,
-    ManifoldType, WalkLimits,
+    geodesic_distance, CoordinateConfig, Fixed, FixedFormat, FixedVector, GeometricHash,
+    HierarchicalHasher, LabelOrder, ManifoldType, ToponError, WalkLimits, Q64_64,
 };
 
 mod common;
+
+type Q22_10 = Fixed<i32, 10>;
 
 const DIM: usize = 16;
 
@@ -20,35 +20,36 @@ fn config(dim: usize) -> CoordinateConfig {
     CoordinateConfig { dimension: dim, manifold_type: ManifoldType::Hyperbolic }
 }
 
-fn taxonomy_hasher() -> HierarchicalHasher {
-    HierarchicalHasher::taxonomy(config(DIM)).unwrap()
+fn taxonomy_hasher<T: FixedFormat>() -> HierarchicalHasher<T> {
+    HierarchicalHasher::<T>::taxonomy(config(DIM)).unwrap()
 }
 
-fn dist(a: &FixedVector<FixedPoint>, b: &FixedVector<FixedPoint>) -> f64 {
-    geodesic_distance(a, b, ManifoldType::Hyperbolic).unwrap().to_f64()
+fn dist<T: FixedFormat>(a: &FixedVector<T>, b: &FixedVector<T>) -> f64 {
+    common::to_f64(geodesic_distance(a, b, ManifoldType::Hyperbolic).unwrap())
 }
 
 // ============================================================================
-// Determinism
+// Determinism & incremental equivalence
 // ============================================================================
 
-#[test]
-fn taxonomy_hash_is_deterministic() {
-    let h1 = taxonomy_hasher();
-    let h2 = taxonomy_hasher();
+fn check_determinism<T: FixedFormat>() {
+    let h1 = taxonomy_hasher::<T>();
+    let h2 = taxonomy_hasher::<T>();
     for path in ["science", "science/physics", "science/physics/quantum", "art/music/jazz"] {
         let a = h1.hash(path.as_bytes()).unwrap();
         let b = h2.hash(path.as_bytes()).unwrap();
-        assert_eq!(a.len(), b.len());
-        for i in 0..a.len() {
-            assert_eq!(a[i], b[i], "{}: component {} differs across instances", path, i);
-        }
+        assert_eq!(T::vector_slice(&a), T::vector_slice(&b), "{} {path}", T::format_name());
     }
 }
 
 #[test]
-fn incremental_walk_matches_full_hash() {
-    let h = taxonomy_hasher();
+fn taxonomy_hash_is_deterministic() {
+    check_determinism::<Q22_10>();
+    check_determinism::<Q64_64>();
+}
+
+fn check_incremental<T: FixedFormat>() {
+    let h = taxonomy_hasher::<T>();
     let full = h.hash(b"science/physics/quantum").unwrap();
 
     let walk = h.walk_origin();
@@ -57,17 +58,18 @@ fn incremental_walk_matches_full_hash() {
     let walk = h.walk_step(&walk, b"quantum").unwrap();
     let inc = h.finish(&walk).unwrap();
 
-    assert_eq!(full.len(), inc.len());
-    for i in 0..full.len() {
-        assert_eq!(full[i], inc[i], "component {} differs (incremental vs full)", i);
-    }
+    assert_eq!(T::vector_slice(&full), T::vector_slice(&inc), "{}", T::format_name());
+}
+
+#[test]
+fn incremental_walk_matches_full_hash() {
+    check_incremental::<Q22_10>();
+    check_incremental::<Q64_64>();
 }
 
 #[test]
 fn root_first_order_is_used_for_taxonomy() {
-    // If the root label were consumed last (domain order), swapping root and
-    // leaf would produce the same walk. Assert it does not.
-    let h = taxonomy_hasher();
+    let h = taxonomy_hasher::<Q64_64>();
     let a = h.hash(b"science/quantum").unwrap();
     let b = h.hash(b"quantum/science").unwrap();
     assert!(dist(&a, &b) > 1e-3, "root-first and root-last collapsed");
@@ -77,11 +79,9 @@ fn root_first_order_is_used_for_taxonomy() {
 // Ancestry monotonicity: dist(parent, child) < dist(parent, stranger)
 // ============================================================================
 
-#[test]
-fn ancestry_monotonicity() {
-    let h = taxonomy_hasher();
+fn check_ancestry<T: FixedFormat>() {
+    let h = taxonomy_hasher::<T>();
 
-    // (parent, child, stranger-in-another-top-level-branch)
     let cases = [
         ("science", "science/physics", "art/music"),
         ("science", "science/biology", "law/contracts"),
@@ -99,35 +99,46 @@ fn ancestry_monotonicity() {
         let d_stranger = dist(&p, &s);
         assert!(
             d_child < d_stranger,
-            "ancestry violated: d({}, {}) = {:.4} >= d({}, {}) = {:.4}",
-            parent, child, d_child, parent, stranger, d_stranger
+            "{}: ancestry violated: d({}, {}) = {:.4} >= d({}, {}) = {:.4}",
+            T::format_name(), parent, child, d_child, parent, stranger, d_stranger
         );
     }
 }
 
 #[test]
+fn ancestry_monotonicity() {
+    check_ancestry::<Q22_10>();
+    check_ancestry::<Q64_64>();
+}
+
+#[test]
 fn parent_is_closer_to_child_than_to_grandchild_stranger() {
-    // A deeper relative in the SAME branch should still beat a same-depth
-    // stranger from a different branch.
-    let h = taxonomy_hasher();
-    let p = h.hash(b"science").unwrap();
-    let grandchild = h.hash(b"science/physics/quantum").unwrap();
-    let stranger_same_depth = h.hash(b"art/music/jazz").unwrap();
-    assert!(
-        dist(&p, &grandchild) < dist(&p, &stranger_same_depth),
-        "grandchild ({:.4}) should be nearer than cross-branch stranger ({:.4})",
-        dist(&p, &grandchild),
-        dist(&p, &stranger_same_depth)
-    );
+    for check in [
+        || {
+            let h = taxonomy_hasher::<Q22_10>();
+            let p = h.hash(b"science").unwrap();
+            let gc = h.hash(b"science/physics/quantum").unwrap();
+            let s = h.hash(b"art/music/jazz").unwrap();
+            assert!(dist(&p, &gc) < dist(&p, &s));
+        },
+        || {
+            let h = taxonomy_hasher::<Q64_64>();
+            let p = h.hash(b"science").unwrap();
+            let gc = h.hash(b"science/physics/quantum").unwrap();
+            let s = h.hash(b"art/music/jazz").unwrap();
+            assert!(dist(&p, &gc) < dist(&p, &s));
+        },
+    ] {
+        check();
+    }
 }
 
 // ============================================================================
-// Sibling separation
+// Sibling separation & branch containment
 // ============================================================================
 
-#[test]
-fn siblings_are_separated() {
-    let h = taxonomy_hasher();
+fn check_siblings<T: FixedFormat>() {
+    let h = taxonomy_hasher::<T>();
     let siblings = [
         "science/physics",
         "science/biology",
@@ -135,36 +146,34 @@ fn siblings_are_separated() {
         "science/geology",
         "science/astronomy",
     ];
-    let points: Vec<FixedVector<FixedPoint>> =
-        siblings.iter().map(|p| h.hash(p.as_bytes()).unwrap()).collect();
+    let points: Vec<FixedVector<T>> = siblings.iter().map(|p| h.hash(p.as_bytes()).unwrap()).collect();
 
     for i in 0..points.len() {
         for j in (i + 1)..points.len() {
             let d = dist(&points[i], &points[j]);
             assert!(
                 d > 0.05,
-                "siblings {} and {} nearly collide (d = {:.6})",
-                siblings[i], siblings[j], d
+                "{}: siblings {} and {} nearly collide (d = {:.6})",
+                T::format_name(), siblings[i], siblings[j], d
             );
         }
     }
-}
 
-#[test]
-fn siblings_stay_within_branch() {
-    // Siblings must separate, but not so far that they leave the parent's
-    // neighborhood: each sibling stays closer to the parent than to a
-    // different top-level branch root.
-    let h = taxonomy_hasher();
     let parent = h.hash(b"science").unwrap();
     let other_root = h.hash(b"art").unwrap();
     for s in ["science/physics", "science/biology", "science/chemistry"] {
         let p = h.hash(s.as_bytes()).unwrap();
         assert!(
             dist(&parent, &p) < dist(&other_root, &p),
-            "{} drifted out of its parent branch", s
+            "{}: {} drifted out of its parent branch", T::format_name(), s
         );
     }
+}
+
+#[test]
+fn siblings_are_separated_and_within_branch() {
+    check_siblings::<Q22_10>();
+    check_siblings::<Q64_64>();
 }
 
 // ============================================================================
@@ -173,8 +182,7 @@ fn siblings_stay_within_branch() {
 
 #[test]
 fn depth_beyond_max_fails_loudly() {
-    let h = taxonomy_hasher();
-    // 9 labels > default max_depth = 8
+    let h = taxonomy_hasher::<Q64_64>();
     let too_deep = b"a/b/c/d/e/f/g/h/i";
     match h.hash(too_deep) {
         Err(ToponError::DepthExceeded { max_depth }) => assert_eq!(max_depth, 8),
@@ -184,7 +192,7 @@ fn depth_beyond_max_fails_loudly() {
 
 #[test]
 fn depth_eight_is_accepted() {
-    let h = taxonomy_hasher();
+    let h = taxonomy_hasher::<Q64_64>();
     let at_limit = b"a/b/c/d/e/f/g/h";
     let point = h.hash(at_limit).unwrap();
     assert_eq!(point.len(), DIM + 1);
@@ -192,47 +200,41 @@ fn depth_eight_is_accepted() {
 
 #[test]
 fn radius_budget_clamps_walk() {
-    // Custom limits with a small budget: an 8-deep walk (harmonic total
-    // ≈ 2.72) must stay inside radius 0.75 of the origin.
-    let budget = FixedPoint::from_str("0.75");
+    let budget = Q64_64::from_str("0.75");
     let limits = WalkLimits { max_depth: 8, radius_budget: budget };
-    let h = HierarchicalHasher::with_options(config(DIM), b'/', LabelOrder::RootFirst, limits).unwrap();
+    let h = HierarchicalHasher::<Q64_64>::with_options(
+        config(DIM),
+        b'/',
+        LabelOrder::RootFirst,
+        limits,
+    )
+    .unwrap();
 
     let point = h.hash(b"a/b/c/d/e/f/g/h").unwrap();
 
-    let mut origin = FixedVector::new(DIM + 1);
-    origin[0] = FixedPoint::one();
+    let mut origin = FixedVector::<Q64_64>::new(DIM + 1);
+    origin[0] = Q64_64::one();
     let r = dist(&origin, &point);
-    // Cumulative step length bounds the radius (triangle inequality);
-    // allow Q22.10 roundoff slack.
     assert!(r <= 0.75 + 0.01, "radius {} exceeds budget 0.75", r);
 }
 
 #[test]
 fn default_walk_stays_far_inside_budget() {
-    // With harmonic depth decay and depth ≤ 8, the cumulative walk length is
-    // H₈ ≈ 2.718 — far inside the budget of 12 (cosh(12) ≈ 81k, safely
-    // representable at Q22.10; cosh overflows at r ≈ 15.2).
-    let h = taxonomy_hasher();
-    let walk = {
-        let mut w = h.walk_origin();
-        for label in [&b"a"[..], b"b", b"c", b"d", b"e", b"f", b"g", b"h"] {
-            w = h.walk_step(&w, label).unwrap();
-        }
-        w
-    };
-    let used = walk.used_radius().to_f64();
+    let h = taxonomy_hasher::<Q22_10>();
+    let mut w = h.walk_origin();
+    for label in [&b"a"[..], b"b", b"c", b"d", b"e", b"f", b"g", b"h"] {
+        w = h.walk_step(&w, label).unwrap();
+    }
+    let used = w.used_radius().to_f64();
     assert!(used < 2.8, "harmonic walk used {} > H8", used);
 
-    // x0 = cosh(r) must be far below Q22.10's integer ceiling.
-    let point = h.finish(&walk).unwrap();
+    let point = h.finish(&w).unwrap();
     assert!(point[0].to_f64() < 10.0, "x0 = {} unexpectedly large", point[0].to_f64());
 }
 
 #[test]
 fn depth_decay_steps_shrink() {
-    // step_i = 1/(i+1): each deeper step consumes strictly less budget.
-    let h = taxonomy_hasher();
+    let h = taxonomy_hasher::<Q64_64>();
     let mut w = h.walk_origin();
     let mut last_step = f64::INFINITY;
     for label in [&b"alpha"[..], b"beta", b"gamma", b"delta"] {
@@ -245,41 +247,42 @@ fn depth_decay_steps_shrink() {
     }
 }
 
-#[test]
-fn all_outputs_satisfy_hyperboloid_constraint() {
-    let h = taxonomy_hasher();
+fn check_hyperboloid_constraint<T: FixedFormat>() {
+    let h = taxonomy_hasher::<T>();
     for path in ["a", "a/b", "science/physics/quantum/entanglement", "a/b/c/d/e/f/g/h"] {
         let p = h.hash(path.as_bytes()).unwrap();
-        let mut spatial_sq = 0.0;
-        for i in 1..p.len() {
-            spatial_sq += p[i].to_f64() * p[i].to_f64();
-        }
-        let constraint = p[0].to_f64() * p[0].to_f64() - spatial_sq;
-        // x0 is quantized to the 2⁻¹⁰ grid, so the constraint residual grows
-        // like 2·x0·2⁻¹⁰ (≈0.015 at the deep-walk x0 ≈ 7.5) — tolerance must
-        // scale with x0, not stay flat.
-        let tol = 5e-3 + 3.0 * p[0].to_f64() / 1024.0;
+        let s = T::vector_slice(&p);
+        let spatial_sq: f64 = s[1..]
+            .iter()
+            .map(|&x| common::to_f64(x) * common::to_f64(x))
+            .sum();
+        let x0 = common::to_f64(s[0]);
+        let constraint = x0 * x0 - spatial_sq;
+        let tol = 5e-3 + 3.0 * x0 / 1024.0;
         assert!(
             (constraint - 1.0).abs() < tol,
-            "{}: x0² − Σxᵢ² = {} (should be 1 ± {})",
-            path, constraint, tol
+            "{} {path}: x0² − Σxᵢ² = {constraint} (should be 1 ± {tol})",
+            T::format_name()
         );
     }
 }
 
+#[test]
+fn all_outputs_satisfy_hyperboloid_constraint() {
+    check_hyperboloid_constraint::<Q22_10>();
+    check_hyperboloid_constraint::<Q64_64>();
+}
+
 // ============================================================================
-// Collision scan — 150k synthetic taxonomy paths
+// Collision scan — 150k synthetic taxonomy paths (Q22.10)
 // ============================================================================
 
-/// Exact-collision scan over 150,000 distinct taxonomy paths.
-///
-/// Uses the incremental walk API the way the vocab loader will: one
-/// walk_step per tree node (30 roots × 50 mids × 100 leaves), cloning walks
-/// at interior nodes. Collision = bit-identical output coordinates.
+/// Exact-collision scan over 150,000 distinct taxonomy paths in Q22.10
+/// (the narrowest production vocabulary format).
 #[test]
 #[cfg_attr(debug_assertions, ignore = "minutes unoptimized — run with `cargo test --release`")]
 fn collision_scan_150k_paths() {
-    let h = taxonomy_hasher();
+    let h = taxonomy_hasher::<Q22_10>();
 
     let mut seen = std::collections::HashSet::with_capacity(150_000);
     let mut total = 0usize;
@@ -296,9 +299,6 @@ fn collision_scan_150k_paths() {
                 let leaf_walk = h.walk_step(&mid_walk, leaf_label.as_bytes()).unwrap();
                 let point = h.finish(&leaf_walk).unwrap();
 
-                // Key on the exact raw bits of every component. Uses the
-                // profile-agnostic fingerprint: `raw() as i64` does not
-                // compile at Q128.128/Q256.256, where raw() is an I256.
                 let key = common::fingerprint_u64(&point);
                 assert!(
                     seen.insert(key),
