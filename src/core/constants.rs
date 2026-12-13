@@ -13,10 +13,10 @@ use crate::ToponError;
 
 /// Largest index accepted by [`sqrt_nth_prime`].
 ///
-/// g_math's prime table holds 1,145 primes (`nth_prime(1144) == Some(9973)`,
-/// `nth_prime(1145) == None`). Pinned by a unit test below so a table change
+/// g_math's prime table holds 1,229 primes (`nth_prime(1228) == Some(9973)`,
+/// `nth_prime(1229) == None`). Pinned by a unit test below so a table change
 /// upstream fails loudly here rather than as an out-of-range error at runtime.
-pub const MAX_PRIME_INDEX: usize = 1144;
+pub const MAX_PRIME_INDEX: usize = 1228;
 
 /// Generate √p for the nth prime p (0-indexed).
 ///

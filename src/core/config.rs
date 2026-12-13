@@ -6,10 +6,10 @@ use crate::ToponError;
 /// Largest `dimension` any hasher accepts.
 ///
 /// Every output dimension consumes one `√p` constant from g_math's prime
-/// table, which holds 1,145 primes (indices `0..=1144`, up to 9,973). A
-/// sphere of dimension `d` needs `d + 1` constants, so `1144` is the largest
+/// table, which holds 1,229 primes (indices `0..=1228`, up to 9,973). A
+/// sphere of dimension `d` needs `d + 1` constants, so `1228` is the largest
 /// dimension that is valid on *every* manifold.
-pub const MAX_DIMENSION: usize = 1144;
+pub const MAX_DIMENSION: usize = 1228;
 
 /// Configuration for coordinate generation.
 ///

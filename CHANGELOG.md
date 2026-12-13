@@ -6,6 +6,14 @@ Versioning tracks hash output as well as API (see "Contract" in
 the README): any release that changes hash output for any input bumps the
 minor version; patch releases are bit-identical.
 
+## 0.5.0 — 2026-12-13
+
+### Breaking / Changed
+
+- **`g_math` 0.7.7 → 0.8.0.** Public signatures re-export and accept `g_math 0.8`'s fixed-point formats (`Fixed<S, F>`, `Q64_64`, etc.); callers sharing `g_math` types must upgrade to `g_math 0.8` together.
+- **Genuine prime table & `MAX_DIMENSION` `1144 → 1228`.** Picks up `g_math 0.8.0`'s fixed `PRIME_TABLE` (all 1,229 primes below 10,000, restoring the 152 primes congruent to `1 mod 30` and removing the 68 composites that were present in `0.7.x`). `MAX_PRIME_INDEX` and `MAX_DIMENSION` increase from `1144` to `1228`.
+- **Golden vectors regenerated (`tests/golden.rs`).** Cases touching only primes `0..9` (`domain/s8`, `domain/e8`, `domain/h8`, `domain_hash/s8`) remain bit-identical to `0.4.0` across all six formats; cases indexing `nth_prime(10+)` (`s16`, `s128`, `h16`, `speed`) now use true prime square roots and `g_math 0.8.0`'s correctly rounded `FixedVector::normalize`.
+
 ## 0.4.0 — 2026-12-01
 
 ### Breaking / Changed

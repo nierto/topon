@@ -332,7 +332,7 @@ advantage grows with dimension (3.7× at S^8, 5.5× at S^128).
   passes over the input. For volume, use a smaller dimension or `SpeedHasher`.
 - **Construct hashers once and reuse them.** The constructor precomputes one
   square root per output dimension; `DomainHasher::new` at S^128 costs ~3 ms.
-- **`dimension` is capped at `MAX_DIMENSION` = 1144**, the size of `g_math`'s
+- **`dimension` is capped at `MAX_DIMENSION` = 1228**, the size of `g_math`'s
   prime table (and further bounded by the format's integer range on narrow
   `Fixed<i32, F>` splits). Zero or larger returns `ToponError::InvalidConfig`.
 - **`SpeedHasher` internal state is 8 lanes (`8 × frac_bits` bits).** At
